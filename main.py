@@ -9,9 +9,12 @@ Method (log space, changes are multiplicative):
     in sorted log values (floor cluster is tight and far below active).
  2. Drop isolated glitches with a median filter on log active values.
  3. Rules A/B: <15 active readings, or active span <14 days -> insufficient.
- 4. Baseline = median log of the first quarter of active readings; a
-    departure is a trailing 5-reading median crossing baseline + threshold
-    (adaptive to baseline noise) and staying there.
+ 4. Baseline = median log of the first quarter of active readings,
+    trimmed of any brief early transient; a departure is a trailing
+    3-reading median crossing baseline + threshold (adaptive to baseline
+    noise) whose early post segment stays elevated. A gradual rise with
+    no abrupt crossing is found instead by a constant-then-linear
+    breakpoint search (prefix sums, O(n)).
  5. Confirmed change needs >=7 post-onset readings spanning >=14 days;
     a 2-5 reading tail at the very end with <7 days to the last reading
     is rule C -> insufficient; a brief transient -> no_change.
@@ -50,13 +53,18 @@ def active_mask(logv):
     best = None  # (gap, cut_index)
     for k in range(n - 1):
         gap = sv[k + 1] - sv[k]
-        if gap <= math.log(2.5):
+        if gap <= math.log(1.4):
             continue
         lo = sv[:k + 1]
+        hi = sv[k + 1:]
         if len(lo) < 1 or len(lo) > 0.8 * n:
             continue
         m = median(lo)
-        if mad_sigma(lo, m) > 0.4:
+        if mad_sigma(lo, m) > 0.25:
+            continue
+        # The floor must sit well below the active level, so a pair of
+        # genuine operating levels within 2x of each other is not split.
+        if sv[k] > median(hi) - math.log(2.0):
             continue
         if best is None or gap > best[0]:
             best = (gap, k)
@@ -84,6 +92,83 @@ def deglitch(ts, ys):
     return keep_t, keep_y
 
 
+def seg_sse(px, py, pxx, pxy, pyy, a, b):
+    """SSE of the least-squares line over prefix-sum slice [a, b)."""
+    n = b - a
+    if n < 2:
+        return 0.0
+    sx = px[b] - px[a]
+    sy = py[b] - py[a]
+    sxx = pxx[b] - pxx[a]
+    sxy = pxy[b] - pxy[a]
+    syy = pyy[b] - pyy[a]
+    den = n * sxx - sx * sx
+    if abs(den) < 1e-12:
+        return max(0.0, syy - sy * sy / n)
+    slope = (n * sxy - sx * sy) / den
+    inter = (sy - slope * sx) / n
+    sse = syy - 2 * inter * sy - 2 * slope * sxy + n * inter * inter \
+        + 2 * inter * slope * sx + slope * slope * sxx
+    return max(0.0, sse)
+
+
+def rise_onset(ct, cy):
+    """Best constant-then-linear breakpoint (O(n) via prefix sums).
+
+    Returns (index, onset_time) or None when no convincing gradual rise.
+    """
+    n = len(ct)
+    px = [0.0] * (n + 1)
+    py = [0.0] * (n + 1)
+    pxx = [0.0] * (n + 1)
+    pxy = [0.0] * (n + 1)
+    pyy = [0.0] * (n + 1)
+    for i in range(n):
+        px[i + 1] = px[i] + ct[i]
+        py[i + 1] = py[i] + cy[i]
+        pxx[i + 1] = pxx[i] + ct[i] * ct[i]
+        pxy[i + 1] = pxy[i] + ct[i] * cy[i]
+        pyy[i + 1] = pyy[i] + cy[i] * cy[i]
+    sse0 = seg_sse(px, py, pxx, pxy, pyy, 0, n)  # constant-only is a line
+    # constant-only SSE: line fit is at least as good; use pure constant:
+    mean_y = py[n] / n
+    sse_const = pyy[n] - 2 * mean_y * py[n] + n * mean_y * mean_y
+    best = None
+    for i in range(6, n - 6):
+        if ct[i - 1] - ct[0] < 10.0 or ct[-1] - ct[i] < 14.0:
+            continue
+        sse = seg_sse(px, py, pxx, pxy, pyy, 0, i) \
+            + seg_sse(px, py, pxx, pxy, pyy, i, n)
+        # pre segment must be near-constant: use constant SSE for it
+        pre_mean = (py[i] - py[0]) / i
+        sse_pre = (pyy[i] - 2 * pre_mean * py[i]
+                   + i * pre_mean * pre_mean)
+        sse = sse_pre + seg_sse(px, py, pxx, pxy, pyy, i, n)
+        if best is None or sse < best[0]:
+            best = (sse, i)
+    if best is None or sse_const <= 0:
+        return None
+    sse, i = best
+    if (sse_const - sse) / sse_const < 0.25:
+        return None
+    # Post slope and end elevation must be substantial.
+    post_n = n - i
+    sx = px[n] - px[i]
+    sy = py[n] - py[i]
+    sxx = pxx[n] - pxx[i]
+    sxy = pxy[n] - pxy[i]
+    den = post_n * sxx - sx * sx
+    slope = (post_n * sxy - sx * sy) / den if abs(den) > 1e-12 else 0.0
+    if slope <= 0:
+        return None
+    pre_mean = py[i] / i
+    end_level = (sy + slope * (ct[-1] * post_n - sx)) / post_n
+    if end_level - pre_mean < 0.35:
+        return None
+    onset = 0.5 * (ct[i - 1] + ct[i])
+    return i, onset
+
+
 def classify(ts, vs):
     n = len(ts)
     if n < 4:
@@ -100,21 +185,38 @@ def classify(ts, vs):
         return "insufficient_data", None
     k = max(6, len(ct) // 4)
     base = median(cy[:k])
-    sigma = max(0.02, mad_sigma(cy[:k], base))
-    thr = max(0.12, 3.0 * sigma)
-    # Departure: first index whose trailing 5-median clears baseline+thr
-    # and whose next 3 readings also stay above it.
+    # Iteratively trim a brief early transient out of the baseline (e.g.
+    # a restart cluster well above the persistent level) and recompute.
+    kept = cy[:k]
+    for _ in range(2):
+        b2 = median(kept)
+        kept2 = [y for y in kept if y <= b2 + 0.15]
+        if len(kept2) < max(3, k // 2):
+            break
+        kept = kept2
+    base = median(kept)
+    sigma = max(0.02, mad_sigma(kept, base))
+    thr = max(0.12, 2.5 * sigma)
+    # Departure candidates in order; accept the first whose early post
+    # segment really stays elevated (rejects brief restart transients).
     dep = None
     for i in range(len(ct)):
-        lo = max(0, i - 4)
+        lo = max(0, i - 2)
         if median(cy[lo:i + 1]) <= base + thr:
             continue
         nxt = cy[i:i + 3]
         if len(nxt) >= 2 and median(nxt) <= base + thr:
             continue
-        dep = i
-        break
+        early = [y for t, y in zip(ct[i:], cy[i:]) if t <= ct[i] + 14.0]
+        if len(early) < 3:
+            early = cy[i:i + 5]
+        if early and median(early) > base + thr:
+            dep = i
+            break
     if dep is None:
+        rise = rise_onset(ct, cy)
+        if rise is not None:
+            return "sustained_rise", rise[1]
         return "no_change", None
     post_n = len(ct) - dep
     post_span = ct[-1] - ct[dep]
@@ -152,7 +254,27 @@ def classify(ts, vs):
     if (late_elev < 0.45 * peak_elev and peak_elev - late_elev > 0.15
             and peak_elev > thr):
         return "spike_recovery", onset
-    if late_elev - mid_elev > 0.30:
+    if late_elev - mid_elev > 0.20:
+        # Gradual rise: the threshold crossing lags the true onset, so
+        # extrapolate the early post-onset trend (linear in value) back
+        # to the baseline level and clamp it near the bracketing interval.
+        dep_t = ct[dep]
+        win = [(t, math.exp(y)) for t, y in zip(post_t, post_y)
+               if t <= dep_t + 18.0]
+        if len(win) < 5:
+            win = [(t, math.exp(y)) for t, y in zip(post_t, post_y)
+                   [:max(5, len(post_t) // 3)]]
+        n_w = len(win)
+        if n_w >= 5:
+            mx = sum(t for t, _ in win) / n_w
+            my = sum(v for _, v in win) / n_w
+            sxx = sum((t - mx) ** 2 for t, _ in win)
+            sxy = sum((t - mx) * (v - my) for t, v in win)
+            if sxx > 0 and sxy > 0:
+                slope = sxy / sxx
+                cross = mx + (math.exp(base) - my) / slope
+                prev_t = ct[dep - 1] if dep > 0 else ct[dep]
+                onset = min(max(cross, prev_t - 4.0), dep_t)
         return "sustained_rise", onset
     return "step_stable", onset
 
